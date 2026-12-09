@@ -1,0 +1,375 @@
+# Enduro lithium-accu (Haidi-BMS, Bluetooth) uitlezen met een losse ESP32.
+#
+# Werkt met accu's waarvan de Bluetooth-naam begint met "HD" en die in de app
+# "ENDURO PRO" verschijnen (getest: Enduro 12 V 30 Ah LiFePO4). Alleen lezen: deze
+# configuratie verandert niets aan de instellingen van de accu.
+#
+# Eerste keer: laat accu_mac op 00:00:00:00:00:00 staan, flash de ESP32 en kijk in de
+# webpagina of het log bij "Gevonden accu". Vul dat adres hieronder in en flash opnieuw.
+#
+# Let op: de accu accepteert één verbinding tegelijk. Staat de Enduro-app open, dan
+# lukt het uitlezen pas weer als de app is afgesloten.
+# Schrijf nooit naar service 1D14D6EE-...: dat is de firmware-update van de accu.
+
+substitutions:
+  name: enduro-accu
+  friendly_name: Enduro accu
+  accu_mac: "00:00:00:00:00:00"
+  # Hoe vaak de ESP32 zelf uitleest, zolang "Automatisch uitlezen" aanstaat. De blueprint
+  # "Accu bijladen" zet die schakelaar uit en bepaalt dan zelf wanneer er gelezen wordt.
+  uitlees_interval: 5min
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  on_boot:
+    then:
+      # Zoek 30 seconden naar Enduro-accu's in de buurt (zie "Gevonden accu").
+      - esp32_ble_tracker.start_scan:
+      - delay: 1min
+      - script.execute: accu_uitlezen
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+# Home Assistant (optioneel): de accu verschijnt dan vanzelf als ESPHome-apparaat.
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: ${friendly_name}
+    password: !secret ap_password
+
+captive_portal:
+
+# Ook zonder Home Assistant te bekijken via http://enduro-accu.local
+web_server:
+  port: 80
+  version: 3
+
+time:
+  - platform: sntp
+    id: tijd
+
+esp32_ble_tracker:
+  scan_parameters:
+    continuous: false
+    duration: 30s
+  on_ble_advertise:
+    then:
+      - lambda: |-
+          // Enduro/Haidi: naam begint met "HD" en Nordic UART-service.
+          std::string naam = x.get_name().str();
+          if (naam.rfind("HD", 0) != 0) return;
+          bool uart = false;
+          for (auto &u : x.get_service_uuids())
+            if (u == esp32_ble_tracker::ESPBTUUID::from_raw("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")) uart = true;
+          if (!uart) return;
+          char mac[MAC_ADDRESS_PRETTY_BUFFER_SIZE];
+          x.address_str_to(mac);
+          ESP_LOGI("accu", "Gevonden accu %s (%s), signaal %d dBm", naam.c_str(), mac, x.get_rssi());
+          id(gevonden_accu).publish_state(std::string(mac) + " (" + naam + ", " + to_string(x.get_rssi()) + " dBm)");
+
+ble_client:
+  - id: accu_ble
+    mac_address: ${accu_mac}
+    auto_connect: false
+    on_connect:
+      then:
+        - lambda: |-
+            // Adressen van de twee schrijfkanalen onthouden; daarna geeft ESPHome de lijst vrij.
+            using esphome::esp32_ble_tracker::ESPBTUUID;
+            auto dienst = ESPBTUUID::from_raw("6E400001-B5A3-F393-E0A9-E50E24DCCA9E");
+            auto *vraag = id(accu_ble).get_characteristic(dienst, ESPBTUUID::from_raw("6E400002-B5A3-F393-E0A9-E50E24DCCA9E"));
+            auto *module = id(accu_ble).get_characteristic(dienst, ESPBTUUID::from_raw("6E400004-B5A3-F393-E0A9-E50E24DCCA9E"));
+            id(accu_vraag_handle) = vraag == nullptr ? 0 : vraag->handle;
+            id(accu_module_handle) = module == nullptr ? 0 : module->handle;
+        # Vangnet: nooit langer dan 20 s verbonden blijven.
+        - delay: 20s
+        - ble_client.disconnect: accu_ble
+
+globals:
+  - id: accu_buffer
+    type: std::vector<uint8_t>
+  - id: accu_gelezen
+    type: bool
+    initial_value: "false"
+  - id: accu_vraag_handle
+    type: uint16_t
+    initial_value: "0"
+  - id: accu_module_handle
+    type: uint16_t
+    initial_value: "0"
+
+interval:
+  - interval: ${uitlees_interval}
+    startup_delay: 2min
+    then:
+      - if:
+          condition:
+            switch.is_on: automatisch_uitlezen
+          then:
+            - script.execute: accu_uitlezen
+
+switch:
+  - platform: template
+    id: automatisch_uitlezen
+    name: Automatisch uitlezen
+    icon: mdi:timer-sync-outline
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+button:
+  - platform: template
+    name: Nu uitlezen
+    icon: mdi:battery-sync
+    on_press:
+      - script.execute: accu_uitlezen
+  - platform: template
+    name: Zoek accu
+    icon: mdi:bluetooth-audio
+    entity_category: diagnostic
+    on_press:
+      - esp32_ble_tracker.start_scan:
+
+script:
+  - id: accu_uitlezen
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: return std::string("${accu_mac}") == "00:00:00:00:00:00";
+          then:
+            - logger.log:
+                level: WARN
+                format: "Nog geen accu_mac ingevuld; zie Gevonden accu"
+            - script.stop: accu_uitlezen
+      - lambda: id(accu_gelezen) = false;
+      - ble_client.connect: accu_ble
+      - delay: 1s
+      # Zelfde ritme als de Enduro-app: wekken en vragen direct achter elkaar, zonder
+      # bevestiging, om en om meetwaarden en versie. De eerste vraag blijft vaak onbeantwoord.
+      - repeat:
+          count: 16
+          then:
+            - if:
+                condition:
+                  lambda: return !id(accu_gelezen) && id(accu_ble).connected();
+                then:
+                  - lambda: |-
+                      static const uint8_t WEK[] = {0x41, 0x54, 0x2B, 0x53, 0x4C, 0x45, 0x45, 0x50, 0x3D, 0x31, 0x2C, 0x31, 0x0D, 0x0A};  // AT+SLEEP=1,1
+                      static const uint8_t METING[] = {0x5A, 0x13, 0x00, 0x5C, 0xE3};
+                      static const uint8_t VERSIE[] = {0xAC, 0xBD, 0xB0, 0x04, 0x00, 0x00};
+                      id(accu_buffer).clear();
+                      id(accu_stuur)->execute(id(accu_module_handle), std::vector<uint8_t>(WEK, WEK + sizeof(WEK)));
+                      if (iteration % 2 == 0)
+                        id(accu_stuur)->execute(id(accu_vraag_handle), std::vector<uint8_t>(METING, METING + sizeof(METING)));
+                      else
+                        id(accu_stuur)->execute(id(accu_vraag_handle), std::vector<uint8_t>(VERSIE, VERSIE + sizeof(VERSIE)));
+                  - delay: 250ms
+                  - lambda: |-
+                      static const uint8_t KLAAR[] = {0x41, 0x54, 0x2B, 0x45, 0x58, 0x49, 0x54, 0x0D, 0x0A};  // AT+EXIT
+                      id(accu_stuur)->execute(id(accu_module_handle), std::vector<uint8_t>(KLAAR, KLAAR + sizeof(KLAAR)));
+                  - delay: 250ms
+      - if:
+          condition:
+            lambda: return !id(accu_gelezen);
+          then:
+            - logger.log:
+                level: WARN
+                format: "Enduro accu: geen geldig antwoord"
+      - ble_client.disconnect: accu_ble
+
+  - id: accu_stuur
+    mode: parallel
+    parameters:
+      handle: uint16_t
+      data: uint8_t[]
+    then:
+      - lambda: |-
+          if (handle == 0 || !id(accu_ble).connected()) return;
+          auto err = esp_ble_gattc_write_char(id(accu_ble).get_gattc_if(), id(accu_ble).get_conn_id(), handle,
+                                              data.size(), const_cast<uint8_t *>(data.data()),
+                                              ESP_GATT_WRITE_TYPE_NO_RSP, ESP_GATT_AUTH_REQ_NONE);
+          if (err != ESP_OK) ESP_LOGW("accu", "Versturen mislukt: %d", err);
+
+text_sensor:
+  - platform: template
+    id: gevonden_accu
+    name: Gevonden accu
+    icon: mdi:bluetooth
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: accu_laatste_meting
+    name: Laatste meting
+    device_class: timestamp
+    update_interval: never
+
+sensor:
+  - platform: ble_client
+    type: characteristic
+    id: accu_antwoord
+    ble_client_id: accu_ble
+    internal: true
+    service_uuid: 6E400001-B5A3-F393-E0A9-E50E24DCCA9E
+    characteristic_uuid: 6E400003-B5A3-F393-E0A9-E50E24DCCA9E
+    notify: true
+    update_interval: never
+    lambda: |-
+      // Antwoord: 5A 13 A1, gegevens (big-endian), CRC16-Modbus (little-endian); samen 166 bytes.
+      const size_t lengte = 166;
+      auto &b = id(accu_buffer);
+      if (b.size() > 512) b.clear();
+      b.insert(b.end(), x.begin(), x.end());
+      for (size_t i = 0; i + lengte <= b.size(); i++) {
+        const uint8_t *d = b.data() + i;
+        if (d[0] != 0x5A || d[1] != 0x13 || d[2] != 0xA1) continue;
+        if (crc16(d, lengte - 2) != (d[lengte - 2] | (d[lengte - 1] << 8))) continue;
+        auto u16 = [d](size_t o) { return encode_uint16(d[o], d[o + 1]); };
+        auto u32 = [d](size_t o) { return encode_uint32(d[o], d[o + 1], d[o + 2], d[o + 3]); };
+        id(accu_stroom).publish_state(static_cast<int32_t>(u32(3)) / 1000.0f);  // teken nog niet bevestigd
+        id(accu_vol).publish_state(u32(11) / 1000.0f);
+        id(accu_resterend).publish_state(u32(15) / 1000.0f);
+        id(accu_spanning).publish_state(u16(19) / 1000.0f);
+        id(accu_laadniveau).publish_state(u16(21));
+        id(accu_cycli).publish_state(u16(23));
+        id(accu_temp1).publish_state(static_cast<int16_t>(u16(33)) / 10.0f);
+        id(accu_temp2).publish_state(static_cast<int16_t>(u16(35)) / 10.0f);
+        id(accu_cel1).publish_state(u16(47) / 1000.0f);
+        id(accu_cel2).publish_state(u16(49) / 1000.0f);
+        id(accu_cel3).publish_state(u16(51) / 1000.0f);
+        id(accu_cel4).publish_state(u16(53) / 1000.0f);
+        auto nu = id(tijd).utcnow();
+        if (nu.is_valid()) id(accu_laatste_meting).publish_state(nu.strftime("%Y-%m-%dT%H:%M:%S+00:00"));
+        id(accu_gelezen) = true;
+        b.clear();
+        break;
+      }
+      return x.size();
+  - platform: template
+    id: accu_laadniveau
+    name: Laadniveau
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+    filters: &verlopen
+      # Geen nieuwe meting: onbekend in plaats van een oude waarde. Ruim boven een dag,
+      # omdat de blueprint maar één keer per dag laat uitlezen als er niet geladen wordt.
+      - timeout: 30h
+  - platform: template
+    id: accu_spanning
+    name: Spanning
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: never
+    filters: *verlopen
+  - platform: template
+    id: accu_stroom
+    name: Stroom
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: never
+    filters: *verlopen
+  - platform: template
+    id: accu_resterend
+    name: Resterende capaciteit
+    unit_of_measurement: "Ah"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    filters: *verlopen
+  - platform: template
+    id: accu_vol
+    name: Volle capaciteit
+    unit_of_measurement: "Ah"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    entity_category: diagnostic
+    filters: *verlopen
+  - platform: template
+    id: accu_cycli
+    name: Laadcycli
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+    entity_category: diagnostic
+    filters: *verlopen
+  - platform: template
+    id: accu_temp1
+    name: Temperatuur 1
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    filters: *verlopen
+  - platform: template
+    id: accu_temp2
+    name: Temperatuur 2
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    filters: *verlopen
+  - platform: template
+    id: accu_cel1
+    name: Cel 1
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    update_interval: never
+    entity_category: diagnostic
+    filters: *verlopen
+  - platform: template
+    id: accu_cel2
+    name: Cel 2
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    update_interval: never
+    entity_category: diagnostic
+    filters: *verlopen
+  - platform: template
+    id: accu_cel3
+    name: Cel 3
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    update_interval: never
+    entity_category: diagnostic
+    filters: *verlopen
+  - platform: template
+    id: accu_cel4
+    name: Cel 4
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    update_interval: never
+    entity_category: diagnostic
+    filters: *verlopen

@@ -1,0 +1,375 @@
+# Read an Enduro lithium battery (Haidi BMS, Bluetooth) with a standalone ESP32.
+#
+# Works with batteries whose Bluetooth name starts with "HD" and that show up in the
+# "ENDURO PRO" app (tested: Enduro 12 V 30 Ah LiFePO4). Read-only: this configuration
+# never changes any battery setting.
+#
+# First time: leave battery_mac at 00:00:00:00:00:00, flash the ESP32 and look for
+# "Found battery" on the web page or in the log. Fill in that address below and flash again.
+#
+# Note: the battery accepts one connection at a time. While the Enduro app is open,
+# reading only works again once the app is closed.
+# Never write to service 1D14D6EE-...: that is the battery's firmware update.
+
+substitutions:
+  name: enduro-battery
+  friendly_name: Enduro battery
+  battery_mac: "00:00:00:00:00:00"
+  # How often the ESP32 reads by itself while "Auto read" is on. The "Battery charging"
+  # blueprint turns that switch off and then decides itself when to read.
+  read_interval: 5min
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  on_boot:
+    then:
+      # Scan for Enduro batteries nearby for 30 seconds (see "Found battery").
+      - esp32_ble_tracker.start_scan:
+      - delay: 1min
+      - script.execute: read_battery
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+# Home Assistant (optional): the battery then shows up as an ESPHome device by itself.
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: ${friendly_name}
+    password: !secret ap_password
+
+captive_portal:
+
+# Also viewable without Home Assistant at http://enduro-battery.local
+web_server:
+  port: 80
+  version: 3
+
+time:
+  - platform: sntp
+    id: sntp_time
+
+esp32_ble_tracker:
+  scan_parameters:
+    continuous: false
+    duration: 30s
+  on_ble_advertise:
+    then:
+      - lambda: |-
+          // Enduro/Haidi: name starts with "HD" and advertises the Nordic UART service.
+          std::string name = x.get_name().str();
+          if (name.rfind("HD", 0) != 0) return;
+          bool uart = false;
+          for (auto &u : x.get_service_uuids())
+            if (u == esp32_ble_tracker::ESPBTUUID::from_raw("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")) uart = true;
+          if (!uart) return;
+          char mac[MAC_ADDRESS_PRETTY_BUFFER_SIZE];
+          x.address_str_to(mac);
+          ESP_LOGI("battery", "Found battery %s (%s), signal %d dBm", name.c_str(), mac, x.get_rssi());
+          id(found_battery).publish_state(std::string(mac) + " (" + name + ", " + to_string(x.get_rssi()) + " dBm)");
+
+ble_client:
+  - id: battery_ble
+    mac_address: ${battery_mac}
+    auto_connect: false
+    on_connect:
+      then:
+        - lambda: |-
+            // Remember the handles of the two write channels; ESPHome frees the list afterwards.
+            using esphome::esp32_ble_tracker::ESPBTUUID;
+            auto service = ESPBTUUID::from_raw("6E400001-B5A3-F393-E0A9-E50E24DCCA9E");
+            auto *request = id(battery_ble).get_characteristic(service, ESPBTUUID::from_raw("6E400002-B5A3-F393-E0A9-E50E24DCCA9E"));
+            auto *module = id(battery_ble).get_characteristic(service, ESPBTUUID::from_raw("6E400004-B5A3-F393-E0A9-E50E24DCCA9E"));
+            id(battery_request_handle) = request == nullptr ? 0 : request->handle;
+            id(battery_module_handle) = module == nullptr ? 0 : module->handle;
+        # Safety net: never stay connected longer than 20 s.
+        - delay: 20s
+        - ble_client.disconnect: battery_ble
+
+globals:
+  - id: battery_buffer
+    type: std::vector<uint8_t>
+  - id: battery_read_done
+    type: bool
+    initial_value: "false"
+  - id: battery_request_handle
+    type: uint16_t
+    initial_value: "0"
+  - id: battery_module_handle
+    type: uint16_t
+    initial_value: "0"
+
+interval:
+  - interval: ${read_interval}
+    startup_delay: 2min
+    then:
+      - if:
+          condition:
+            switch.is_on: auto_read
+          then:
+            - script.execute: read_battery
+
+switch:
+  - platform: template
+    id: auto_read
+    name: Auto read
+    icon: mdi:timer-sync-outline
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+button:
+  - platform: template
+    name: Read now
+    icon: mdi:battery-sync
+    on_press:
+      - script.execute: read_battery
+  - platform: template
+    name: Find battery
+    icon: mdi:bluetooth-audio
+    entity_category: diagnostic
+    on_press:
+      - esp32_ble_tracker.start_scan:
+
+script:
+  - id: read_battery
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: return std::string("${battery_mac}") == "00:00:00:00:00:00";
+          then:
+            - logger.log:
+                level: WARN
+                format: "battery_mac not set yet; see Found battery"
+            - script.stop: read_battery
+      - lambda: id(battery_read_done) = false;
+      - ble_client.connect: battery_ble
+      - delay: 1s
+      # Same rhythm as the Enduro app: wake and request right after each other, without
+      # acknowledgement, alternating measurements and version. The first request often goes unanswered.
+      - repeat:
+          count: 16
+          then:
+            - if:
+                condition:
+                  lambda: return !id(battery_read_done) && id(battery_ble).connected();
+                then:
+                  - lambda: |-
+                      static const uint8_t WAKE[] = {0x41, 0x54, 0x2B, 0x53, 0x4C, 0x45, 0x45, 0x50, 0x3D, 0x31, 0x2C, 0x31, 0x0D, 0x0A};  // AT+SLEEP=1,1
+                      static const uint8_t MEASURE[] = {0x5A, 0x13, 0x00, 0x5C, 0xE3};
+                      static const uint8_t VERSION[] = {0xAC, 0xBD, 0xB0, 0x04, 0x00, 0x00};
+                      id(battery_buffer).clear();
+                      id(battery_send)->execute(id(battery_module_handle), std::vector<uint8_t>(WAKE, WAKE + sizeof(WAKE)));
+                      if (iteration % 2 == 0)
+                        id(battery_send)->execute(id(battery_request_handle), std::vector<uint8_t>(MEASURE, MEASURE + sizeof(MEASURE)));
+                      else
+                        id(battery_send)->execute(id(battery_request_handle), std::vector<uint8_t>(VERSION, VERSION + sizeof(VERSION)));
+                  - delay: 250ms
+                  - lambda: |-
+                      static const uint8_t DONE[] = {0x41, 0x54, 0x2B, 0x45, 0x58, 0x49, 0x54, 0x0D, 0x0A};  // AT+EXIT
+                      id(battery_send)->execute(id(battery_module_handle), std::vector<uint8_t>(DONE, DONE + sizeof(DONE)));
+                  - delay: 250ms
+      - if:
+          condition:
+            lambda: return !id(battery_read_done);
+          then:
+            - logger.log:
+                level: WARN
+                format: "Enduro battery: no valid response"
+      - ble_client.disconnect: battery_ble
+
+  - id: battery_send
+    mode: parallel
+    parameters:
+      handle: uint16_t
+      data: uint8_t[]
+    then:
+      - lambda: |-
+          if (handle == 0 || !id(battery_ble).connected()) return;
+          auto err = esp_ble_gattc_write_char(id(battery_ble).get_gattc_if(), id(battery_ble).get_conn_id(), handle,
+                                              data.size(), const_cast<uint8_t *>(data.data()),
+                                              ESP_GATT_WRITE_TYPE_NO_RSP, ESP_GATT_AUTH_REQ_NONE);
+          if (err != ESP_OK) ESP_LOGW("battery", "Send failed: %d", err);
+
+text_sensor:
+  - platform: template
+    id: found_battery
+    name: Found battery
+    icon: mdi:bluetooth
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: last_reading
+    name: Last reading
+    device_class: timestamp
+    update_interval: never
+
+sensor:
+  - platform: ble_client
+    type: characteristic
+    id: battery_response
+    ble_client_id: battery_ble
+    internal: true
+    service_uuid: 6E400001-B5A3-F393-E0A9-E50E24DCCA9E
+    characteristic_uuid: 6E400003-B5A3-F393-E0A9-E50E24DCCA9E
+    notify: true
+    update_interval: never
+    lambda: |-
+      // Response: 5A 13 A1, data (big-endian), CRC16-Modbus (little-endian); 166 bytes in total.
+      const size_t length = 166;
+      auto &b = id(battery_buffer);
+      if (b.size() > 512) b.clear();
+      b.insert(b.end(), x.begin(), x.end());
+      for (size_t i = 0; i + length <= b.size(); i++) {
+        const uint8_t *d = b.data() + i;
+        if (d[0] != 0x5A || d[1] != 0x13 || d[2] != 0xA1) continue;
+        if (crc16(d, length - 2) != (d[length - 2] | (d[length - 1] << 8))) continue;
+        auto u16 = [d](size_t o) { return encode_uint16(d[o], d[o + 1]); };
+        auto u32 = [d](size_t o) { return encode_uint32(d[o], d[o + 1], d[o + 2], d[o + 3]); };
+        id(battery_current).publish_state(static_cast<int32_t>(u32(3)) / 1000.0f);  // sign not confirmed yet
+        id(battery_full).publish_state(u32(11) / 1000.0f);
+        id(battery_remaining).publish_state(u32(15) / 1000.0f);
+        id(battery_voltage).publish_state(u16(19) / 1000.0f);
+        id(battery_level).publish_state(u16(21));
+        id(battery_cycles).publish_state(u16(23));
+        id(battery_temp1).publish_state(static_cast<int16_t>(u16(33)) / 10.0f);
+        id(battery_temp2).publish_state(static_cast<int16_t>(u16(35)) / 10.0f);
+        id(battery_cell1).publish_state(u16(47) / 1000.0f);
+        id(battery_cell2).publish_state(u16(49) / 1000.0f);
+        id(battery_cell3).publish_state(u16(51) / 1000.0f);
+        id(battery_cell4).publish_state(u16(53) / 1000.0f);
+        auto now = id(sntp_time).utcnow();
+        if (now.is_valid()) id(last_reading).publish_state(now.strftime("%Y-%m-%dT%H:%M:%S+00:00"));
+        id(battery_read_done) = true;
+        b.clear();
+        break;
+      }
+      return x.size();
+  - platform: template
+    id: battery_level
+    name: State of charge
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+    filters: &expire
+      # No new reading: unknown instead of an old value. Well over a day, because the
+      # blueprint only reads once a day while not charging.
+      - timeout: 30h
+  - platform: template
+    id: battery_voltage
+    name: Voltage
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: never
+    filters: *expire
+  - platform: template
+    id: battery_current
+    name: Current
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: never
+    filters: *expire
+  - platform: template
+    id: battery_remaining
+    name: Remaining capacity
+    unit_of_measurement: "Ah"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    filters: *expire
+  - platform: template
+    id: battery_full
+    name: Full capacity
+    unit_of_measurement: "Ah"
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    entity_category: diagnostic
+    filters: *expire
+  - platform: template
+    id: battery_cycles
+    name: Charge cycles
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+    entity_category: diagnostic
+    filters: *expire
+  - platform: template
+    id: battery_temp1
+    name: Temperature 1
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    filters: *expire
+  - platform: template
+    id: battery_temp2
+    name: Temperature 2
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    filters: *expire
+  - platform: template
+    id: battery_cell1
+    name: Cell 1
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    update_interval: never
+    entity_category: diagnostic
+    filters: *expire
+  - platform: template
+    id: battery_cell2
+    name: Cell 2
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    update_interval: never
+    entity_category: diagnostic
+    filters: *expire
+  - platform: template
+    id: battery_cell3
+    name: Cell 3
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    update_interval: never
+    entity_category: diagnostic
+    filters: *expire
+  - platform: template
+    id: battery_cell4
+    name: Cell 4
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    update_interval: never
+    entity_category: diagnostic
+    filters: *expire

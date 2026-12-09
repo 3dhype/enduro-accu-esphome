@@ -1,0 +1,311 @@
+blueprint:
+  name: Charge a battery during the cheapest hours
+  description: >-
+    Charges a battery through a smart plug, in the cheapest block of hours according to a
+    price sensor with a forecast (for example Nord Pool, ENTSO-e or your energy supplier), or
+    without a price sensor at a fixed time. Below the start level a block is scheduled, and
+    from then on it charges up to the target level. Below the emergency level it charges
+    right away. Charging stops when full, after the maximum charging time, or when no
+    reading has come in for half an hour.
+
+
+    Optionally the automation decides when the battery is read: every day at a fixed time,
+    every 5 minutes while the charger is on or charging is due, and every hour again if the
+    daily reading failed. To use this, select the read button and the device's own auto-read
+    switch: that switch is then turned off.
+
+
+    Made for the ESPHome configuration enduro-battery.yaml, but usable for any battery with
+    a state of charge and a sensor holding the time of the last reading.
+
+
+    Turning the "charge" helper on yourself = charge to full now; turning it off = stop.
+    Switching only happens on a reading less than 10 minutes old.
+  domain: automation
+  input:
+    battery:
+      name: Battery
+      input:
+        battery_level:
+          name: State of charge
+          selector:
+            entity:
+              filter:
+                domain: sensor
+                device_class: battery
+        last_reading:
+          name: Time of last reading
+          description: Sensor with device_class timestamp that changes on every reading.
+          selector:
+            entity:
+              filter:
+                device_class: timestamp
+        read_button:
+          name: Read button (optional)
+          description: Button that starts a new reading. Leave empty if the battery is read often enough by itself.
+          default: ""
+          selector:
+            entity:
+              filter:
+                domain: button
+        auto_read_switch:
+          name: Auto-read switch (optional)
+          description: >-
+            Switch with which the device reads by itself at regular intervals. With a read
+            button, the automation turns this off, so that only the automation decides when to read.
+          default: ""
+          selector:
+            entity:
+              filter:
+                domain: switch
+        daily_read_time:
+          name: Daily reading at
+          description: Only with a read button. Pick a time when tomorrow's prices are known.
+          default: "15:00:00"
+          selector:
+            time: {}
+    charging:
+      name: Charging
+      input:
+        charger:
+          name: Charger plug
+          selector:
+            entity:
+              filter:
+                domain: switch
+        charge_request:
+          name: Charge helper (input_boolean)
+          selector:
+            entity:
+              filter:
+                domain: input_boolean
+        charge_from:
+          name: Charge-from helper (input_datetime with date and time)
+          selector:
+            entity:
+              filter:
+                domain: input_datetime
+        start_level:
+          name: Schedule at or below
+          default: 50
+          selector:
+            number:
+              min: 5
+              max: 95
+              unit_of_measurement: "%"
+        emergency_level:
+          name: Charge immediately at or below
+          default: 20
+          selector:
+            number:
+              min: 0
+              max: 90
+              unit_of_measurement: "%"
+        target_level:
+          name: Charge up to
+          default: 100
+          selector:
+            number:
+              min: 50
+              max: 100
+              unit_of_measurement: "%"
+        block_hours:
+          name: Length of the cheap block
+          default: 4
+          selector:
+            number:
+              min: 1
+              max: 12
+              unit_of_measurement: hours
+        max_hours:
+          name: Maximum charging time
+          default: 12
+          selector:
+            number:
+              min: 1
+              max: 48
+              unit_of_measurement: hours
+        price_sensor:
+          name: Price sensor with forecast (optional)
+          description: >-
+            Sensor with the prices for the coming hours in an attribute (forecast, raw_today and
+            raw_tomorrow, prices or data), per hour or per quarter hour. Leave empty to charge
+            at a fixed time.
+          default: ""
+          selector:
+            entity:
+              filter:
+                domain: sensor
+        fixed_start_time:
+          name: Fixed start time without prices
+          description: Used when there is no price sensor or it provides no prices.
+          default: "02:00:00"
+          selector:
+            time: {}
+        notification:
+          name: Notification when the battery is not full after the maximum charging time (optional)
+          default: []
+          selector:
+            action: {}
+
+triggers:
+  - trigger: time_pattern
+    minutes: /5
+  - trigger: state
+    id: reading
+    entity_id: !input last_reading
+  - trigger: state
+    id: requested
+    entity_id: !input charge_request
+    from: "off"
+    to: "on"
+  - trigger: state
+    id: stopped
+    entity_id: !input charge_request
+    from: "on"
+    to: "off"
+  - trigger: time
+    id: daily
+    at: !input daily_read_time
+
+variables:
+  battery_level: !input battery_level
+  last_reading: !input last_reading
+  read_button: !input read_button
+  auto_read_switch: !input auto_read_switch
+  charger: !input charger
+  charge_request: !input charge_request
+  charge_from: !input charge_from
+  start_level: !input start_level
+  emergency_level: !input emergency_level
+  target_level: !input target_level
+  block_hours: !input block_hours
+  max_hours: !input max_hours
+  price_sensor: !input price_sensor
+  fixed_start_time: !input fixed_start_time
+  daily_read_time: !input daily_read_time
+  level: "{{ states(battery_level) | float(-1) }}"
+  since_reading: "{{ now().timestamp() - as_timestamp(states(last_reading), 0) }}"
+  charging: "{{ is_state(charger, 'on') }}"
+  requested: "{{ is_state(charge_request, 'on') }}"
+  due: "{{ now().timestamp() >= state_attr(charge_from, 'timestamp') | float(0) }}"
+  on_since: "{{ (now() - states[charger].last_changed).total_seconds() if states[charger] is not none else 0 }}"
+
+conditions:
+  - condition: template
+    value_template: "{{ states(charger) in ['on', 'off'] }}"
+
+actions:
+  - if:
+      - condition: template
+        value_template: "{{ read_button != '' and auto_read_switch != '' and is_state(auto_read_switch, 'on') }}"
+    then:
+      - action: switch.turn_off
+        target:
+          entity_id: "{{ auto_read_switch }}"
+  - if:
+      - condition: template
+        value_template: >
+          {{ read_button != '' and trigger.id not in ['reading', 'stopped']
+             and (trigger.id == 'daily' or charging
+                  or (requested and (due or (0 <= level <= emergency_level)))
+                  or (trigger.id == '' and now().minute == 0 and since_reading > 24.5 * 3600
+                      and now().strftime('%H:%M') != daily_read_time[:5])) }}
+    then:
+      - action: button.press
+        target:
+          entity_id: "{{ read_button }}"
+  - choose:
+      - alias: Charging turned off by hand
+        conditions: "{{ trigger.id == 'stopped' and charging }}"
+        sequence:
+          - action: switch.turn_off
+            target:
+              entity_id: "{{ charger }}"
+      - alias: Full
+        conditions: "{{ since_reading < 600 and level >= target_level and (charging or requested) }}"
+        sequence:
+          - action: switch.turn_off
+            target:
+              entity_id: "{{ charger }}"
+          - action: input_boolean.turn_off
+            target:
+              entity_id: "{{ charge_request }}"
+      - alias: Maximum charging time reached
+        conditions: "{{ charging and on_since > max_hours * 3600 }}"
+        sequence:
+          - action: switch.turn_off
+            target:
+              entity_id: "{{ charger }}"
+          - action: input_boolean.turn_off
+            target:
+              entity_id: "{{ charge_request }}"
+          - sequence: !input notification
+      - alias: No reading for half an hour while charging
+        conditions: "{{ charging and since_reading > 1800 and on_since > 1800 }}"
+        sequence:
+          - action: switch.turn_off
+            target:
+              entity_id: "{{ charger }}"
+      - alias: Nearly empty or due
+        conditions: >
+          {{ not charging and since_reading < 600 and 0 <= level < target_level
+             and ((level <= emergency_level and (requested or trigger.id == 'reading'))
+                  or (requested and due)) }}
+        sequence:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: "{{ charge_request }}"
+          - action: switch.turn_on
+            target:
+              entity_id: "{{ charger }}"
+      - alias: Schedule charging
+        conditions: >
+          {{ trigger.id == 'reading' and since_reading < 600 and not charging and not requested
+             and 0 <= level <= start_level }}
+        sequence:
+          - action: input_datetime.set_datetime
+            target:
+              entity_id: "{{ charge_from }}"
+            data:
+              # Cheapest block starting within 24 hours, on average hourly prices. Without
+              # prices: the next fixed start time.
+              timestamp: >
+                {% set hour = now().replace(minute=0, second=0, microsecond=0).timestamp() %}
+                {% set a = states[price_sensor].attributes if price_sensor != '' and states[price_sensor] is not none else {} %}
+                {% set ns = namespace(total={}, n={}, start=none, best=none) %}
+                {% for entries in [a.get('forecast'), a.get('raw_today'), a.get('raw_tomorrow'), a.get('prices'), a.get('data')] %}
+                  {% for f in (entries if entries is iterable and entries is not string else []) if f is mapping %}
+                    {% set t = [f.get('datetime'), f.get('start'), f.get('start_time'), f.get('startsAt'), f.get('time'), f.get('from')] | select('defined') | reject('none') | first | default(none) %}
+                    {% set p = [f.get('electricity_price'), f.get('total'), f.get('value'), f.get('price')] | reject('none') | first | default(none) %}
+                    {% set ts = as_timestamp(t, none) if t is not none else none %}
+                    {% if ts is not none and p is number %}
+                      {% set k = ((ts // 3600) * 3600) | int | string %}
+                      {% set ns.total = dict(ns.total, **{k: ns.total.get(k, 0) + p}) %}
+                      {% set ns.n = dict(ns.n, **{k: ns.n.get(k, 0) + 1}) %}
+                    {% endif %}
+                  {% endfor %}
+                {% endfor %}
+                {% for i in range(24) %}
+                  {% set b = namespace(total=0, ok=true) %}
+                  {% for j in range(block_hours | int) %}
+                    {% set k = (hour + (i + j) * 3600) | int | string %}
+                    {% if k in ns.n %}
+                      {% set b.total = b.total + ns.total[k] / ns.n[k] %}
+                    {% else %}
+                      {% set b.ok = false %}
+                    {% endif %}
+                  {% endfor %}
+                  {% if b.ok and (ns.best is none or b.total < ns.best) %}
+                    {% set ns.best = b.total %}
+                    {% set ns.start = hour + i * 3600 %}
+                  {% endif %}
+                {% endfor %}
+                {% set fixed = today_at(fixed_start_time[:5]) %}
+                {% set fixed = fixed if now() < fixed else fixed + timedelta(days=1) %}
+                {{ ns.start if ns.start is not none else fixed.timestamp() }}
+          - action: input_boolean.turn_on
+            target:
+              entity_id: "{{ charge_request }}"
+
+mode: queued

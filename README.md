@@ -1,139 +1,137 @@
-# Enduro-accu uitlezen met ESPHome
+# Read an Enduro battery with ESPHome
 
-Een ESP32 leest via Bluetooth een Enduro lithium-accu (LiFePO4) uit, zonder de Enduro-app. Je ziet
-de waarden op een eigen webpagina, en als je wilt ook in Home Assistant.
+An ESP32 reads an Enduro lithium battery (LiFePO4) over Bluetooth, without the Enduro app. You
+see the values on its own web page, and in Home Assistant if you like.
 
-**Alleen lezen.** De ESP32 verandert niets aan de accu. Hij verbindt een paar seconden en
-verbreekt de verbinding dan weer.
+**Read-only.** The ESP32 changes nothing on the battery. It connects for a few seconds and then
+disconnects again.
 
-In deze map:
+In this folder:
 
-- `enduro-accu.yaml`: de ESPHome-configuratie voor de ESP32.
-- `blueprints/accu_bijladen_goedkoop_uur.yaml`: een optionele Home Assistant-blueprint die de
-  accu via een slimme stekker bijlaadt op een goedkoop uur (zie onderaan).
+- `enduro-battery.yaml`: the ESPHome configuration for the ESP32.
+- `blueprints/battery_charge_cheapest_hours.yaml`: an optional Home Assistant blueprint that
+  charges the battery through a smart plug during the cheapest hours (see below).
 
-## Welke accu's
+## Which batteries
 
-Getest met een Enduro 12 V 30 Ah LiFePO4. Waarschijnlijk werkt het ook met andere Enduro-accu's die:
+Tested with an Enduro 12 V 30 Ah LiFePO4. It probably also works with other Enduro batteries that:
 
-- in de app **ENDURO PRO** verschijnen (van Haidi Energy), en
-- in een Bluetooth-scanner een naam hebben die begint met **`HD`**.
+- show up in the **ENDURO PRO** app (by Haidi Energy), and
+- have a name starting with **`HD`** in a Bluetooth scanner.
 
-## Wat je ziet
+## What you get
 
-Laadniveau, spanning, stroom, resterende en volle capaciteit, laadcycli, twee temperaturen, de
-vier celspanningen en het tijdstip van de laatste meting.
+State of charge, voltage, current, remaining and full capacity, charge cycles, two temperatures,
+the four cell voltages and the time of the last reading.
 
-Twee dingen zijn nog niet bevestigd:
+Two things are not confirmed yet:
 
-- **Stroom:** het teken (laden of ontladen) en de schaal zijn nog niet nagemeten tijdens laden en
-  ontladen.
-- **Laadcycli en temperaturen:** de betekenis is afgeleid, niet officieel.
+- **Current:** the sign (charging or discharging) and the scale have not been checked while
+  charging and discharging.
+- **Charge cycles and temperatures:** their meaning is inferred, not official.
 
-## Installeren
+## Installation
 
-1. Kopieer `secrets.yaml.example` naar `secrets.yaml` en vul je wifi en wachtwoorden in.
-2. Flash `enduro-accu.yaml` op een ESP32 (bijvoorbeeld een ESP32 DevKit) met
-   [ESPHome](https://esphome.io). Getest met ESPHome 2026.11.2.
-3. Zet de ESP32 binnen zo'n 10 meter van de accu.
-4. **Sluit de Enduro-app op je telefoon helemaal af.** De accu accepteert maar één verbinding
-   tegelijk.
-5. Open `http://enduro-accu.local`. Onder **Gevonden accu** staat na een halve minuut het
-   Bluetooth-adres. Niets gevonden? Druk op **Zoek accu**.
-6. Vul dat adres in bij `accu_mac` bovenin `enduro-accu.yaml` en flash opnieuw.
+1. Copy `secrets.yaml.example` to `secrets.yaml` and fill in your wifi and passwords.
+2. Flash `enduro-battery.yaml` to an ESP32 (for example an ESP32 DevKit) with
+   [ESPHome](https://esphome.io). Tested with ESPHome 2026.11.2.
+3. Place the ESP32 within about 10 metres of the battery.
+4. **Close the Enduro app on your phone completely.** The battery accepts only one connection at
+   a time.
+5. Open `http://enduro-battery.local`. After half a minute, **Found battery** shows the Bluetooth
+   address. Nothing found? Press **Find battery**.
+6. Fill in that address as `battery_mac` at the top of `enduro-battery.yaml` and flash again.
 
-Na een minuut verschijnen de eerste waarden. Met **Nu uitlezen** lees je de accu direct uit.
+The first values appear after a minute. **Read now** reads the battery immediately.
 
-Gebruik je geen Home Assistant? Haal dan het blok `api:` weg.
+Not using Home Assistant? Remove the `api:` block.
 
-## Instellen
+## Settings
 
-Bovenin `enduro-accu.yaml`, onder `substitutions`:
+At the top of `enduro-battery.yaml`, under `substitutions`:
 
-| Instelling | Standaard | Betekenis |
+| Setting | Default | Meaning |
 |---|---|---|
-| `accu_mac` | `00:00:00:00:00:00` | Bluetooth-adres van de accu |
-| `uitlees_interval` | `5min` | Hoe vaak de ESP32 zelf uitleest, zolang **Automatisch uitlezen** aanstaat |
-| `name` / `friendly_name` | `enduro-accu` / `Enduro accu` | Naam van de ESP32 |
+| `battery_mac` | `00:00:00:00:00:00` | Bluetooth address of the battery |
+| `read_interval` | `5min` | How often the ESP32 reads by itself, while **Auto read** is on |
+| `name` / `friendly_name` | `enduro-battery` / `Enduro battery` | Name of the ESP32 |
 
-Komt er 30 uur lang geen meting binnen, dan worden de waarden *onbekend*. Kijk bij
-**Laatste meting** hoe oud de waarden zijn.
+If no reading comes in for 30 hours, the values become *unknown*. **Last reading** shows how old
+the values are.
 
-## Problemen
+## Troubleshooting
 
-- **"Connection open error" of geen verbinding:** de Enduro-app is nog verbonden, of de ESP32
-  staat te ver weg.
-- **"Geen geldig antwoord":** probeer het nog eens. Blijft het zo, dan gebruikt jouw accu
-  misschien een ander protocol.
+- **"Connection open error" or no connection:** the Enduro app is still connected, or the ESP32
+  is too far away.
+- **"No valid response":** try again. If it keeps happening, your battery may use a different
+  protocol.
 
-## Het protocol
+## The protocol
 
-Ontcijferd uit een opname van het Bluetooth-verkeer van de app. Er is geen versleuteling of
-koppeling nodig.
+Decoded from a capture of the app's Bluetooth traffic. No encryption or pairing is needed.
 
-- **Verbinding:** Nordic UART-service `6E400001-B5A3-F393-E0A9-E50E24DCCA9E`.
-- **Vraag:** stuur zonder bevestiging (write without response):
-  1. `AT+SLEEP=1,1\r\n` naar `6E400004-…`
-  2. direct daarna `5A 13 00 5C E3` naar `6E400002-…`
-  3. na 250 ms `AT+EXIT\r\n` naar `6E400004-…`
+- **Connection:** Nordic UART service `6E400001-B5A3-F393-E0A9-E50E24DCCA9E`.
+- **Request:** send without acknowledgement (write without response):
+  1. `AT+SLEEP=1,1\r\n` to `6E400004-…`
+  2. right after that `5A 13 00 5C E3` to `6E400002-…`
+  3. after 250 ms `AT+EXIT\r\n` to `6E400004-…`
 
-  Herhaal dit elke halve seconde, om en om met de versievraag `AC BD B0 04 00 00`. De eerste
-  vraag blijft vaak onbeantwoord.
-- **Antwoord:** komt als notificatie op `6E400003-…`. Het is 166 bytes lang, begint met
-  `5A 13 A1` en eindigt met een CRC16-Modbus (little-endian). De waarden zijn big-endian, en de
-  plaats is geteld vanaf het begin van het antwoord:
+  Repeat this every half second, alternating with the version request `AC BD B0 04 00 00`. The
+  first request often goes unanswered.
+- **Response:** arrives as a notification on `6E400003-…`. It is 166 bytes long, starts with
+  `5A 13 A1` and ends with a CRC16-Modbus (little-endian). Values are big-endian, and the offset
+  is counted from the start of the response:
 
-| Plaats | Grootte | Waarde |
+| Offset | Size | Value |
 |---|---|---|
-| 3 | int32 | stroom in mA (teken onbevestigd) |
-| 7 | uint32 | ontwerpcapaciteit in mAh |
-| 11 | uint32 | volle capaciteit in mAh |
-| 15 | uint32 | resterende capaciteit in mAh |
-| 19 | uint16 | spanning in mV |
-| 21 | uint16 | laadniveau in % |
-| 23 | uint16 | laadcycli (waarschijnlijk) |
-| 33 | uint16 | temperatuur 1 × 0,1 °C (waarschijnlijk) |
-| 35 | uint16 | temperatuur 2 × 0,1 °C (waarschijnlijk) |
-| 47 | 4 × uint16 | celspanningen in mV |
+| 3 | int32 | current in mA (sign unconfirmed) |
+| 7 | uint32 | design capacity in mAh |
+| 11 | uint32 | full capacity in mAh |
+| 15 | uint32 | remaining capacity in mAh |
+| 19 | uint16 | voltage in mV |
+| 21 | uint16 | state of charge in % |
+| 23 | uint16 | charge cycles (probably) |
+| 33 | uint16 | temperature 1 × 0.1 °C (probably) |
+| 35 | uint16 | temperature 2 × 0.1 °C (probably) |
+| 47 | 4 × uint16 | cell voltages in mV |
 
-**Let op:** schrijf nooit naar service `1D14D6EE-FD63-4FA1-BFA4-8F47B42119F0` (kenmerken
-`F7BF3564-…` en `984227F3-…`). Dat is de firmware-update van de Bluetooth-module; schrijven zet
-de accu in de updatestand.
+**Warning:** never write to service `1D14D6EE-FD63-4FA1-BFA4-8F47B42119F0` (characteristics
+`F7BF3564-…` and `984227F3-…`). That is the firmware update of the Bluetooth module; writing to
+it puts the battery into update mode.
 
-## Blueprint: bijladen op een goedkoop uur
+## Blueprint: charging during the cheapest hours
 
-Hangt de lader aan een slimme stekker, dan laadt deze blueprint de accu automatisch bij.
+If the charger is plugged into a smart plug, this blueprint charges the battery automatically.
 
-- Bij 50 % kiest hij het goedkoopste blok van 4 uur binnen 24 uur. Vanaf dan laadt hij tot
-  100 % en zet hij de stekker uit.
-- Bij 20 % of lager laadt hij meteen.
-- Hij stopt ook na 12 uur laden, of als er een halfuur geen meting binnenkomt.
-- Alle niveaus en tijden zijn instelbaar.
+- At 50 %, it picks the cheapest 4-hour block within 24 hours. From then on it charges up to
+  100 % and turns the plug off.
+- At 20 % or lower, it charges right away.
+- It also stops after 12 hours of charging, or when no reading comes in for half an hour.
+- All levels and times are adjustable.
 
-**Prijzen:** geef een prijssensor met verwachting op. Herkend worden de attributen `forecast`
-(bijvoorbeeld Zonneplan), `raw_today` en `raw_tomorrow` (bijvoorbeeld Nord Pool), `prices` en
-`data`, met prijzen per uur of per kwartier. Zonder prijssensor begint het laden op een vaste
-tijd, standaard 02:00.
+**Prices:** select a price sensor with a forecast. Recognised attributes are `forecast`,
+`raw_today` and `raw_tomorrow` (for example Nord Pool), `prices` and `data`, with prices per
+hour or per quarter hour. Without a price sensor, charging starts at a fixed time, 02:00 by
+default.
 
-**Uitlezen:** geef **Nu uitlezen** op als uitleesknop en **Automatisch uitlezen** als schakelaar.
-De blueprint zet die schakelaar dan uit en laat zelf uitlezen: elke dag op een vaste tijd
-(standaard 15:00, dan zijn de prijzen van morgen meestal bekend), elke 5 minuten als de lader
-aanstaat of het laden moet beginnen, en elk uur opnieuw als de dagelijkse meting mislukt.
-Vind je één meting per dag te weinig, laat de schakelaar dan weg: dan leest de ESP32 gewoon
-elke 5 minuten.
+**Reading:** select **Read now** as the read button and **Auto read** as the switch. The
+blueprint then turns that switch off and triggers the readings itself: every day at a fixed time
+(15:00 by default, when tomorrow's prices are usually known), every 5 minutes while the charger
+is on or charging is due, and every hour again if the daily reading failed. If one reading a day
+is too few for you, leave the switch out: the ESP32 then simply reads every 5 minutes.
 
-Na flink gebruik van de accu kun je het beste even op **Nu uitlezen** drukken, zodat het laden
-meteen wordt gepland.
+After heavy use of the battery, it is best to press **Read now**, so charging gets scheduled
+right away.
 
-**Installeren:**
+**Installation:**
 
-1. Zet `blueprints/accu_bijladen_goedkoop_uur.yaml` in Home Assistant in
-   `config/blueprints/automation/`, en herlaad de automations.
-2. Maak twee helpers aan: een **schakelaar** (input_boolean), bijvoorbeeld "Accu bijladen", en
-   een **datum en tijd** (input_datetime met datum én tijd), bijvoorbeeld "Accu laden vanaf".
-3. Maak een automation van de blueprint en kies de sensoren, de stekker en de helpers.
+1. Put `blueprints/battery_charge_cheapest_hours.yaml` in Home Assistant under
+   `config/blueprints/automation/`, and reload automations.
+2. Create two helpers: a **toggle** (input_boolean), for example "Battery charge", and a
+   **date and/or time** (input_datetime with date and time), for example "Battery charge from".
+3. Create an automation from the blueprint and select the sensors, the plug and the helpers.
 
-Zet je de helper "bijladen" zelf aan, dan laadt hij nu tot vol. Zet je hem uit, dan stopt het
-laden. Er wordt alleen geschakeld op een meting die minder dan 10 minuten oud is.
+Turning the "charge" helper on yourself charges to full now. Turning it off stops charging.
+Switching only happens on a reading less than 10 minutes old.
 
-Gebruik op eigen risico. Dit project is niet van of goedgekeurd door Enduro of Haidi.
+Use at your own risk. This project is not made or endorsed by Enduro or Haidi.
